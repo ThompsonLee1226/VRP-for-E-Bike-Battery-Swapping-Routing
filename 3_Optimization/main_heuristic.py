@@ -42,6 +42,8 @@ from Pre_Process import (
     select_random_datetime,
     list_available_hours,
     prepare_optimize_inputs,
+    resolve_region_depot,
+    region_instance_label,
     extract_grid_coordinates,
     haversine_distance,
     calculate_travel_time_matrix,
@@ -313,6 +315,9 @@ def run_heuristic_pipeline(
     verbose=True,
     experiment_id="M6",
     instance_name="default",
+    # === 子区域切分 (None = 全区域, 行为不变) ===
+    region_k=None,
+    region_id=None,
 ):
     """一站式执行贪心 + 2-opt 元启发式, 返回与 main_STGraph 同构的结果字典。"""
     _Y = list(y_levels) if y_levels is not None else Y_LEVELS
@@ -323,6 +328,7 @@ def run_heuristic_pipeline(
         config={
             "C_max": C_max, "T_total": T_total, "P_intervals": P_intervals,
             "K_neighbors": K_neighbors, "vehicle_speed_kmh": vehicle_speed_kmh,
+            "region_k": region_k, "region_id": region_id,
         },
     )
 
@@ -332,11 +338,23 @@ def run_heuristic_pipeline(
               f"speed={vehicle_speed_kmh}km/h")
 
     # Step 1: 快照 + 参数
-    grids, grid_params, snapshot_df = prepare_optimize_inputs(data_file, target_datetime=target_datetime)
+    grids, grid_params, snapshot_df = prepare_optimize_inputs(
+        data_file, target_datetime=target_datetime,
+        region_k=region_k, region_id=region_id,
+    )
     grid_coords = extract_grid_coordinates(snapshot_df)
+    if verbose:
+        print(f"  Instance scope: {region_instance_label(region_k, region_id)}"
+              + (f"  (sub-region {region_id} of k={region_k})"
+                 if region_id is not None else "  (all grids)"))
+        print(f"  Original grid count: {len(grids)}")
+    # 配置了子区域则用分区文件的区域质心 (按日恒定), 否则用全网格质心
     if depot_lat is None or depot_lon is None:
-        depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
-        depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
+        if region_id is not None:
+            depot_lat, depot_lon = resolve_region_depot(region_k, region_id)
+        else:
+            depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
+            depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
 
     # Step 2: 效用张量
     Omega, tau_list = generate_offline_utility_matrix(

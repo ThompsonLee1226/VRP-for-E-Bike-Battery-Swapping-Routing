@@ -23,6 +23,103 @@ TRAINING_RESULT_DIR = os.path.normpath(os.path.join(
 ))
 DEFAULT_PREDICTION_FILE = os.path.join(TRAINING_RESULT_DIR, "prediction_CB_Hurdle.csv")
 
+# =============================================================================
+# ★ 子区域切分接口 (region_partition)
+# =============================================================================
+# 把全部数值实验从"整片区域"缩到"某一个子区域"上, 只需要设置下面两个常量:
+#     REGION_K  : 分区数 (10 或 20), 由 region_partition/build_partition.py 生成
+#     REGION_ID : 该分区中的一个子区域编号, 例如 "R07"
+#
+# 两者都保持 None 时, 行为与改动前完全一致 —— 使用全部区域, 不引入任何回归。
+#
+# 全部下游函数 (prepare_optimize_inputs / build_travel_time_matrix_from_csv 等)
+# 都会自动跟随该设置: 快照被裁剪到子区域, grid 集合、depot (子区域质心) 和
+# 旅行时间矩阵随之收缩。
+#
+# 切换区域时可用以下命令查看候选与各区域的失衡程度:
+#     python region_partition/region_api.py --k 20 --summary
+#     python region_partition/region_api.py --k 20 --rank "2025/11/05 18:00"
+REGION_K = None
+REGION_ID = None
+
+# region_partition 模块所在目录 (相对本文件定位, 便于整体搬移)
+REGION_PARTITION_DIR = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "..", "region_partition"))
+
+
+def apply_region_filter(df, region_k=None, region_id=None):
+    """把快照 DataFrame 裁剪到指定子区域。
+
+    参数:
+        df:        含 h3 列的快照 DataFrame
+        region_k:  分区数; 默认取模块级 REGION_K
+        region_id: 子区域编号; 默认取模块级 REGION_ID
+
+    返回:
+        DataFrame: 裁剪后的快照。未配置子区域时原样返回。
+
+    注意: 当 region_k / region_id 已设置但 region_partition 不可用时, 这里会
+    抛出异常而不是静默回退到全区域 —— 静默回退会让实验在错误的范围上跑完,
+    比直接报错更难发现。
+    """
+    region_k = REGION_K if region_k is None else region_k
+    region_id = REGION_ID if region_id is None else region_id
+
+    if region_k is None and region_id is None:
+        return df  # 默认: 全区域, 与原行为一致
+    if region_k is None or region_id is None:
+        raise ValueError(
+            "REGION_K 与 REGION_ID 必须同时设置 (或同时为 None)。"
+            f"当前: REGION_K={region_k!r}, REGION_ID={region_id!r}"
+        )
+
+    import sys
+    if REGION_PARTITION_DIR not in sys.path:
+        sys.path.insert(0, REGION_PARTITION_DIR)
+    from region_api import load_index  # noqa: E402
+
+    idx = load_index(int(region_k))
+    filtered = idx.filter_frame(df, str(region_id))
+    if filtered.empty:
+        raise ValueError(
+            f"区域过滤后为空: k={region_k}, region_id={region_id!r}。"
+            f"请检查该区域编号是否存在于 partition_k{region_k} 中。"
+        )
+    return filtered
+
+
+def resolve_region_depot(region_k, region_id):
+    """子区域的 depot 坐标 —— 取分区文件中该区域的质心。
+
+    与 "depot 位于活跃网格质心" 的全区约定同源, 只是换到子区域上计算。之所以
+    从分区文件读而不是用快照网格现算, 是因为分区质心按日、按小时**恒定**:
+    同一区域在不同时刻跑实验时 depot 不会漂移, 实例之间才可比。
+
+    参数:
+        region_k:  分区数 (10 或 20)
+        region_id: 子区域编号, 例如 "R01"
+
+    返回:
+        (lat, lon)
+    """
+    import sys
+    if REGION_PARTITION_DIR not in sys.path:
+        sys.path.insert(0, REGION_PARTITION_DIR)
+    from region_api import region_depot  # noqa: E402
+
+    return region_depot(int(region_k), str(region_id))
+
+
+def region_instance_label(region_k=None, region_id=None):
+    """实例标签: 配置了子区域时返回如 ``"k20_R01"``, 否则返回 ``"full"``。
+
+    写进实验产物 (目录名 / CSV 列), 用于区分同一批实验里跑的到底是全区还是子区域。
+    """
+    region_k = REGION_K if region_k is None else region_k
+    region_id = REGION_ID if region_id is None else region_id
+    if region_k is None or region_id is None:
+        return "full"
+    return f"k{int(region_k)}_{str(region_id)}"
+
 
 def list_available_hours(file_path=None, start=None, end=None):
     """列出 CSV 文件中所有可用的唯一小时时间戳。
@@ -88,8 +185,13 @@ def validate_required_columns(df, required_cols, dataset_name):
         raise ValueError(f"{dataset_name} missing required columns: {missing}")
 
 
-def load_prediction_snapshot(file_path, target_datetime=DEFAULT_TARGET_DATETIME):
-    """读取指定时间点的全部节点预测数据。"""
+def load_prediction_snapshot(file_path, target_datetime=DEFAULT_TARGET_DATETIME,
+                            region_k=None, region_id=None):
+    """读取指定时间点的全部节点预测数据。
+
+    region_k / region_id 不为 None 时, 只保留落在该子区域内的节点
+    (默认取模块级 REGION_K / REGION_ID; 两者均为 None 则保持全区域)。
+    """
     df = pd.read_csv(file_path)
     validate_required_columns(df, ["datetime", "h3"], "prediction file")
 
@@ -109,6 +211,8 @@ def load_prediction_snapshot(file_path, target_datetime=DEFAULT_TARGET_DATETIME)
 
     snapshot_df["h3"] = snapshot_df["h3"].astype(str)
     snapshot_df = snapshot_df.drop_duplicates(subset=["h3"], keep="last").reset_index(drop=True)
+    # 裁剪到子区域 (未配置时为空操作)
+    snapshot_df = apply_region_filter(snapshot_df, region_k=region_k, region_id=region_id)
     return snapshot_df
 
 
@@ -168,9 +272,19 @@ def prepare_optimize_inputs(
     target_datetime=DEFAULT_TARGET_DATETIME,
     theta_soon_global=None,
     theta_normal_global=None,
+    region_k=None,
+    region_id=None,
 ):
-    """一站式生成 Optimize 所需的 grids 与 grid_params。"""
-    snapshot_df = load_prediction_snapshot(file_path, target_datetime=target_datetime)
+    """一站式生成 Optimize 所需的 grids 与 grid_params。
+
+    region_k / region_id: 把实例限制在一个子区域内 (见本文件顶部的区域切分接口)。
+    注意 theta (回电/低电电池混合比例) 是在裁剪后的快照上计算的, 因此切换到子
+    区域时该比例会自动变成该区域自身的比例, 而不是全区的平均比例。
+    """
+    snapshot_df = load_prediction_snapshot(
+        file_path, target_datetime=target_datetime,
+        region_k=region_k, region_id=region_id,
+    )
     if theta_soon_global is None or theta_normal_global is None:
         theta_soon_global, theta_normal_global = calculate_theta(snapshot_df)
     grid_params = build_grid_params_from_snapshot(
@@ -316,7 +430,8 @@ def calculate_travel_time_matrix(grids, grid_coords, vehicle_speed_kmh=30.0):
     return travel_time
 
 
-def build_travel_time_matrix_from_csv(file_path, target_datetime=DEFAULT_TARGET_DATETIME, vehicle_speed_kmh=30.0):
+def build_travel_time_matrix_from_csv(file_path, target_datetime=DEFAULT_TARGET_DATETIME,
+                                      vehicle_speed_kmh=30.0, region_k=None, region_id=None):
     """
     一站式从 CSV 文件读取数据并构建旅行时间矩阵。
 
@@ -324,13 +439,17 @@ def build_travel_time_matrix_from_csv(file_path, target_datetime=DEFAULT_TARGET_
     - file_path: CSV 文件路径 (需包含 h3, latitude, longitude 列)
     - target_datetime: 目标时间点
     - vehicle_speed_kmh: 车辆恒定行驶速度 (km/h)，默认 30 km/h
+    - region_k / region_id: 限制到某个子区域 (见本文件顶部的区域切分接口)
 
     返回:
     - travel_time: dict of dict, travel_time[i][j] 旅行时间 (小时)
     - grids: 格点 ID 列表
     - grid_coords: dict, 各格点的经纬度
     """
-    snapshot_df = load_prediction_snapshot(file_path, target_datetime=target_datetime)
+    snapshot_df = load_prediction_snapshot(
+        file_path, target_datetime=target_datetime,
+        region_k=region_k, region_id=region_id,
+    )
     grids = list(snapshot_df["h3"].astype(str))
     grid_coords = extract_grid_coordinates(snapshot_df)
     travel_time = calculate_travel_time_matrix(grids, grid_coords, vehicle_speed_kmh=vehicle_speed_kmh)

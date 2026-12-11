@@ -21,6 +21,8 @@ from Pre_Process import (
     extract_grid_coordinates,
     haversine_distance,
     calculate_travel_time_matrix,
+    resolve_region_depot,
+    region_instance_label,
 )
 
 # 统一实验工具
@@ -139,6 +141,9 @@ def run_optimization_pipeline(
     instance_name="default",
     geo_fencing=True,
     time_limit_s=1200,
+    # === 子区域切分 (None = 全区域, 行为不变) ===
+    region_k=None,
+    region_id=None,
 ):
     """一站式执行完整管线 (Delta + MCF 版本)。"""
     _y = y_levels if y_levels is not None else list(range(1, C_max + 1))
@@ -153,6 +158,8 @@ def run_optimization_pipeline(
             "C_max": C_max,
             "T_total": T_total,
             "model_type": "Delta-MCF",
+            "region_k": region_k,
+            "region_id": region_id,
         }
     )
 
@@ -165,14 +172,26 @@ def run_optimization_pipeline(
 
     # Step 1-2: 数据加载 + 坐标提取
     grids, grid_params, snapshot_df = prepare_optimize_inputs(
-        data_file, target_datetime=target_datetime
+        data_file, target_datetime=target_datetime,
+        region_k=region_k, region_id=region_id,
     )
     original_grid_count = len(grids)
     grid_coords = extract_grid_coordinates(snapshot_df)
 
+    if verbose:
+        print(f"  Instance scope: {region_instance_label(region_k, region_id)}"
+              + (f"  (sub-region {region_id} of k={region_k})"
+                 if region_id is not None else "  (all grids)"))
+        print(f"  Original grid count: {original_grid_count}")
+
+    # 若未指定 depot 坐标：配置了子区域则用该分区文件的区域质心（按日恒定），
+    # 否则用当前网格质心（与原行为一致）。
     if depot_lat is None or depot_lon is None:
-        depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
-        depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
+        if region_id is not None:
+            depot_lat, depot_lon = resolve_region_depot(region_k, region_id)
+        else:
+            depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
+            depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
 
     travel_time = build_full_travel_time_matrix(
         grids, grid_coords, depot_lat, depot_lon, vehicle_speed_kmh

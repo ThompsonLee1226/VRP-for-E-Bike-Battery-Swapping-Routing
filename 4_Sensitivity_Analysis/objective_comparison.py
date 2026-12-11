@@ -34,12 +34,13 @@ DATA = os.path.join(ROOT, "2_Training", "Training_Results",
 # drain at all.  Keeping the two scripts on one instance set is the point: an
 # objective comparison run on a different regime than the policy comparison cannot
 # be read against it.
-#   rank 1   2025/10/25 07:00  net_ds +0.1615  drain 485   morning peak
-#   rank 2   2025/11/09 07:00  net_ds +0.1610  drain 494   morning peak
-#   rank 50  2025/10/24 14:00  net_ds +0.0721  drain 220   moderate outflow
-#   rank 200 2025/11/04 15:00  net_ds +0.0190  drain  58   marginal outflow
-#   rank 400 2025/10/27 09:00  net_ds -0.0218  drain   0   CONTROL (nothing drains)
-# net_ds = sum_j(lambda_j - rho_j) / sum_j(n_soon_j + n_normal_j).
+#   rank 1   2025/10/25 07:00  drain 485   morning peak
+#   rank 2   2025/11/09 07:00  drain 494   morning peak
+#   rank 50  2025/10/24 14:00  drain 220   moderate outflow
+#   rank 200 2025/11/04 15:00  drain  58   marginal outflow
+#   rank 400 2025/10/27 09:00  drain   0   CONTROL (nothing drains)
+# This ladder was ranked under the earlier net-drift/stock metric;
+# select_snapshots.py now ranks by net_flow = sum(lam-rho)/sum(lam+rho).
 # Regenerate with:  python select_snapshots.py --all-hours --ranks 1 2 50 200 400
 # NOTE: on rank 400 every grid refills on its own, so a reduction-based objective
 # (`lost`) and a deviation-based one (`target`) are both degenerate there by

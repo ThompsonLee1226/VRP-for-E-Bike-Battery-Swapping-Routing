@@ -21,6 +21,8 @@ from Pre_Process import (
     extract_grid_coordinates,
     haversine_distance,
     calculate_travel_time_matrix,
+    resolve_region_depot,
+    region_instance_label,
 )
 
 # 统一实验工具
@@ -172,6 +174,9 @@ def run_optimization_pipeline(
     instance_name="default",
     geo_fencing=True,
     time_limit_s=1200,
+    # === 子区域切分 (None = 全区域, 行为不变) ===
+    region_k=None,
+    region_id=None,
 ):
     """
     一站式执行 "预测 → 预处理 → 效用矩阵 → Geo-Fencing 剪枝 → PLA 优化" 完整管线。
@@ -189,6 +194,8 @@ def run_optimization_pipeline(
             "C_max": C_max,
             "T_total": T_total,
             "model_type": "SOS2-PLA",
+            "region_k": region_k,
+            "region_id": region_id,
         }
     )
 
@@ -202,13 +209,17 @@ def run_optimization_pipeline(
         print("=" * 60)
 
     grids, grid_params, snapshot_df = prepare_optimize_inputs(
-        data_file, target_datetime=target_datetime
+        data_file, target_datetime=target_datetime,
+        region_k=region_k, region_id=region_id,
     )
     original_grid_count = len(grids)
 
     if verbose:
         print(f"  Data file: {data_file}")
         print(f"  Target time: {pd.Timestamp(target_datetime).floor('h')}")
+        print(f"  Instance scope: {region_instance_label(region_k, region_id)}"
+              + (f"  (sub-region {region_id} of k={region_k})"
+                 if region_id is not None else "  (all grids)"))
         print(f"  Original grid count: {original_grid_count}")
 
     # -----------------------------------------------------------------
@@ -221,12 +232,18 @@ def run_optimization_pipeline(
 
     grid_coords = extract_grid_coordinates(snapshot_df)
 
-    # 若未指定 depot 坐标，使用所有网格的质心
+    # 若未指定 depot 坐标：配置了子区域则用该分区文件的区域质心（按日恒定），
+    # 否则用当前网格质心（与原行为一致）。
     if depot_lat is None or depot_lon is None:
-        depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
-        depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
+        if region_id is not None:
+            depot_lat, depot_lon = resolve_region_depot(region_k, region_id)
+            depot_src = f"sub-region {region_id} centroid (partition k={region_k})"
+        else:
+            depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
+            depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
+            depot_src = "grid centroid"
         if verbose:
-            print(f"  Depot coordinates unspecified; auto-using grid centroid: "
+            print(f"  Depot coordinates unspecified; auto-using {depot_src}: "
                   f"({depot_lat:.6f}, {depot_lon:.6f})")
     else:
         if verbose:

@@ -37,6 +37,8 @@ from Pre_Process import (
     list_available_hours,
     generate_offline_utility_matrix,
     prepare_optimize_inputs,
+    resolve_region_depot,
+    region_instance_label,
     extract_grid_coordinates,
     haversine_distance,
     calculate_travel_time_matrix,
@@ -160,6 +162,9 @@ def run_optimization_pipeline(
     experiment_id="M1",        # 实验组代号, 用于 MetricsCollector 标注
     instance_name="default",   # 实例名, 用于输出文件命名
     time_limit_s=1200,         # Gurobi 求解时间上限 (秒)
+    # === 子区域切分 (None = 全区域, 行为不变) ===
+    region_k=None,
+    region_id=None,
 ):
     """一站式执行时空图全流程处理管线。
 
@@ -181,6 +186,8 @@ def run_optimization_pipeline(
             "P_intervals": P_intervals,
             "C_max": C_max,
             "T_total": T_total,
+            "region_k": region_k,
+            "region_id": region_id,
         }
     )
     collector.geo_fencing_enabled = geo_fencing
@@ -201,15 +208,26 @@ def run_optimization_pipeline(
 
     # Step 1-2: 原始快照加载与地理坐标解析
     grids, grid_params, snapshot_df = prepare_optimize_inputs(
-        data_file, target_datetime=target_datetime
+        data_file, target_datetime=target_datetime,
+        region_k=region_k, region_id=region_id,
     )
     original_grid_count = len(grids)
     grid_coords = extract_grid_coordinates(snapshot_df)
 
-    # 缺省状态下自动计算全网格质心作为 Depot
+    if verbose:
+        print(f"  Instance scope: {region_instance_label(region_k, region_id)}"
+              + (f"  (sub-region {region_id} of k={region_k})"
+                 if region_id is not None else "  (all grids)"))
+        print(f"  Original grid count: {original_grid_count}")
+
+    # 缺省状态下自动计算 Depot: 配置了子区域则用分区文件的区域质心 (按日恒定),
+    # 否则用全网格质心 (与原行为一致)。
     if depot_lat is None or depot_lon is None:
-        depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
-        depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
+        if region_id is not None:
+            depot_lat, depot_lon = resolve_region_depot(region_k, region_id)
+        else:
+            depot_lat = float(np.mean([c[0] for c in grid_coords.values()]))
+            depot_lon = float(np.mean([c[1] for c in grid_coords.values()]))
 
     travel_time = build_full_travel_time_matrix(
         grids, grid_coords, depot_lat, depot_lon, vehicle_speed_kmh

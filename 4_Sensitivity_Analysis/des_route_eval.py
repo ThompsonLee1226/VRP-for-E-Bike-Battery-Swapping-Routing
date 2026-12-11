@@ -21,8 +21,8 @@ STATE PER GRID:  (n_low, n_soon, n_normal)
                low batteries first, then soon batteries, to normal
   * low stock is static between swaps (same convention as the paper's model)
 
-THREE GROUPS OF METRICS
------------------------
+FOUR GROUPS OF METRICS
+----------------------
 1. GLOBAL   -- summed over all grids
 2. VISITED  -- summed over only the grids this route stopped at  (the prefix is `v_`)
    The global figures are dominated by the ~650 grids the vehicle never reaches,
@@ -30,7 +30,27 @@ THREE GROUPS OF METRICS
    figures ask the question that actually separates the methods: given a fixed
    battery budget, were the swaps spent where they mattered?
 
-3. TIMING   -- the one axis only a time-indexed method can compete on
+   `v_` is about the ROUTE.  It is not the same as the sub-region scope below:
+   a route can visit only part of a sub-region, and can in principle visit grids
+   outside it.
+
+3. REGION   -- summed over a caller-supplied sub-region  (the prefix is `r_`)
+   Pass ``score_cells`` to simulate_route.  The point is to let the *background
+   process* be global (all 697 grids evolving, so the simulated system is the
+   real city) while the *verdict* is read off one sub-region only.
+
+   Note what this does and does not do.  Grids evolve independently here -- one
+   grid's inventory never affects another's -- so simulating globally and
+   scoring a region gives the same marginal distribution for that region as
+   simulating the region alone, PROVIDED the route stays inside the region and
+   the return-mix parameter theta is the same.  What actually makes the two
+   differ is (a) theta taken from the global snapshot instead of the regional
+   one, and (b) a route that spends part of its budget outside the region.  So
+   the ``r_`` scope is a genuine change only when the caller passes a global
+   ``grid_params`` / route; otherwise it just re-states the global numbers on a
+   subset and costs 20x the runtime.
+
+4. TIMING   -- the one axis only a time-indexed method can compete on
    `late_visits`    : visited grids that had ALREADY run dry before the vehicle
                       arrived -- the visit came too late to save the demand
    `mean_stock_visit`: mean serviceable stock standing at the moment of arrival
@@ -57,11 +77,15 @@ SOON_WEIGHT = 0.8
 
 
 def simulate_route(grid_params, route, T, theta_soon, theta_normal, rng,
-                   dt=0.005, return_trace=False):
+                   dt=0.005, return_trace=False, score_cells=None):
     """One replication of the whole system under a given route.
 
     grid_params : {grid_id: {'n_low','n_soon','n_normal','rho','lam'}}
     route       : [(grid_id, arrival_time_hours, y_swapped), ...]
+    score_cells : optional iterable of grid ids defining the sub-region whose
+                  metrics are reported under the ``r_`` prefix.  ``None`` emits
+                  no ``r_`` keys, so existing callers are unaffected.  Grids
+                  outside it are still simulated -- that is the point.
     """
     all_ids = list(grid_params.keys())
     idx = {g: i for i, g in enumerate(all_ids)}
@@ -193,6 +217,26 @@ def simulate_route(grid_params, route, T, theta_soon, theta_normal, rng,
     out = scoped(np.ones(n_g, dtype=bool))
     out.update({("v_" + k): v for k, v in scoped(visited).items()})
 
+    # ---- sub-region scope --------------------------------------------------
+    if score_cells is not None:
+        want = {str(c) for c in score_cells}
+        rmask = np.array([g in want for g in all_ids], dtype=bool)
+        out["r_n_cells"] = int(rmask.sum())
+        if rmask.any():
+            out.update({("r_" + k): v for k, v in scoped(rmask).items()})
+            # Per-cell normalisation: the region totals grow with how many of
+            # the region's grids happen to be active at this hour, so a raw
+            # total would compare different-sized regions on different scales.
+            n_r = int(rmask.sum())
+            out["r_quality_per_cell"] = out["r_served_quality"] / n_r
+            out["r_lost_per_cell"] = out["r_lost"] / n_r
+        else:
+            out.update({("r_" + k): 0.0 for k in
+                        ("served_quality", "served_normal", "served_soon", "lost",
+                         "stockout_events", "end_serviceable", "end_low")})
+            out["r_quality_per_cell"] = 0.0
+            out["r_lost_per_cell"] = 0.0
+
     # ---- per-stop / per-swap normalisation ---------------------------------
     # The visited-scope TOTALS are dominated by how MANY grids the route stopped
     # at: a policy that dumps the whole budget into 2 grids posts a bigger V total
@@ -226,12 +270,13 @@ def simulate_route(grid_params, route, T, theta_soon, theta_normal, rng,
 
 
 def evaluate(grid_params, route, T, theta_soon, theta_normal, n_rep=400,
-             seed=12345, dt=0.005):
+             seed=12345, dt=0.005, score_cells=None):
     """Run n_rep replications of ONE route.  Returns {metric: mean/sd/ci95}."""
     rng = np.random.default_rng(seed)
     acc = {}
     for _ in range(n_rep):
-        r = simulate_route(grid_params, route, T, theta_soon, theta_normal, rng, dt=dt)
+        r = simulate_route(grid_params, route, T, theta_soon, theta_normal, rng,
+                           dt=dt, score_cells=score_cells)
         for k, v in r.items():
             acc.setdefault(k, []).append(v)
     return _summarise(acc)
@@ -249,7 +294,7 @@ def _summarise(acc):
 
 
 def evaluate_paired(grid_params, routes, T, theta_soon, theta_normal,
-                    n_rep=400, seed=12345, dt=0.005):
+                    n_rep=400, seed=12345, dt=0.005, score_cells=None):
     """Evaluate SEVERAL routes on the SAME random draws (common random numbers).
 
     Every method replays replication `rep` from the same seed, so the background
@@ -274,7 +319,7 @@ def evaluate_paired(grid_params, routes, T, theta_soon, theta_normal,
         for n in names:
             rng = np.random.default_rng(seed + rep)
             r = simulate_route(grid_params, routes[n], T, theta_soon, theta_normal,
-                               rng, dt=dt)
+                               rng, dt=dt, score_cells=score_cells)
             for k, v in r.items():
                 per_rep[n].setdefault(k, []).append(v)
 

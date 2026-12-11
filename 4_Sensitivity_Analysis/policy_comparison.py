@@ -29,8 +29,8 @@ USAGE
 
     # one snapshot, fewer replications, for a quick look
     python policy_comparison.py 
-    --snapshots "2025/10/25 07:00" "2025/11/09 07:00" "2025/10/24 14:00" "2025/11/04 15:00" "2025/10/27 09:00" 
-    --n-rep 200 --out Results/policy_comparison_v2
+    --snapshots "2025/11/08 07:00"
+    --k 20   --region R01 
 
     # list what would run, without running it
     python policy_comparison.py --dry-run
@@ -64,26 +64,20 @@ import benchmark_policies as BP
 
 PRED_FILE = os.path.join(ROOT, "2_Training", "Training_Results",
                          "20260727_115935", "prediction_CB_Hurdle.csv")
-# The five FORMAL snapshots: ranks 1 / 2 / 50 / 200 / 400 of the net-drift
-# ranking over the all-hours pool, i.e. a pre-declared ladder from "the region is
-# bleeding" to "nothing drains at all":
+# The five FORMAL snapshots: ranks 1 / 2 / 50 / 200 / 400 of a pre-declared ladder
+# from "the region is bleeding" to "nothing drains at all".  The ladder was ranked
+# under the earlier net-drift/stock metric; the runtime readout below reports
+# net_flow instead, so the two need not agree on a given snapshot.
+# Re-rank with:  python select_snapshots.py --all-hours --ranks 1 2 50 200 400
 #
-#   rank    snapshot          net_ds   drain   what it is for
-#      1    2025/10/25 07:00   0.1615    485   morning peak, strongest net outflow
-#      2    2025/11/09 07:00   0.1610    494   morning peak, strongest net outflow
-#     50    2025/10/24 14:00   0.0721    220   moderate outflow
-#    200    2025/11/04 15:00   0.0190     58   marginal outflow
-#    400    2025/10/27 09:00  -0.0218      0   CONTROL: no grid drains, returns cover
-#                                              demand; do-nothing is already at the
-#                                              ceiling and no method can gain here
-#
-# net_ds = sum_j(lambda_j - rho_j) / sum_j(n_soon_j + n_normal_j): the fraction of
-# the standing stock the region loses over the 1-hour horizon (negative = gains).
-# The old criterion (d/s = sum lambda / stock) ignored rho and put 2025/11/08 18:00
-# first -- a snapshot with 3293 rentals but 3257 returns, where nothing drains and
-# every method ties.  A benchmark must be run where the treatment can matter, and
-# must say which regime each instance is in.
-# Regenerate with:  python select_snapshots.py --all-hours --ranks 1 2 50 200 400
+#   rank    snapshot          drain   what it is for
+#      1    2025/10/25 07:00    485   morning peak, strongest net outflow
+#      2    2025/11/09 07:00    494   morning peak, strongest net outflow
+#     50    2025/10/24 14:00    220   moderate outflow
+#    200    2025/11/04 15:00     58   marginal outflow
+#    400    2025/10/27 09:00      0   CONTROL: no grid drains, returns cover
+#                                     demand; do-nothing is already at the ceiling
+#                                     and no method can gain here
 DEFAULT_SNAPSHOTS = ["2025/10/25 07:00",
                      "2025/11/09 07:00",
                      "2025/10/24 14:00",
@@ -100,12 +94,20 @@ DEFAULT_N_REP = 500            # under CRN the paired CI is driven by the coupli
                                # not by the replication count; 200 already resolves
                                # what 100 independent streams could not.
 
-FIELDS = ["snapshot", "method", "kind", "status", "n_stops", "total_swaps",
+FIELDS = ["snapshot", "region_k", "region_id", "instance",
+          "method", "kind", "status", "n_stops", "total_swaps",
           "route_span_h",
           # global scope (all grids)
           "DES_served_quality", "DES_served_quality_ci",
           "DES_lost", "DES_lost_ci", "DES_stockout_events",
           "DES_end_serviceable", "DES_end_low",
+          # sub-region scope: the SAME global simulation, read off one sub-region.
+          # This is the headline when --region is given: the background process
+          # is the whole city, but the verdict is the sub-region's numbers.
+          "R_n_cells", "R_served_quality", "R_served_quality_ci",
+          "R_lost", "R_lost_ci", "R_stockout_events", "R_end_serviceable",
+          "R_quality_per_cell", "R_lost_per_cell",
+          "d_Rquality", "d_Rquality_ci", "d_Rlost", "d_Rlost_ci",
           # visited scope (only the grids the route stopped at) + its CIs
           "V_served_quality", "V_served_quality_ci",
           "V_lost", "V_lost_ci", "V_stockout_events", "V_stockout_events_ci",
@@ -126,11 +128,33 @@ FIELDS = ["snapshot", "method", "kind", "status", "n_stops", "total_swaps",
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
-def _load_snapshot(ts):
-    """-> grids, grid_params (fluid rates NOT used by the benchmarks), coords."""
-    grids, gp, snap = PP.prepare_optimize_inputs(PRED_FILE, target_datetime=ts)
+def _load_snapshot(ts, region_k=None, region_id=None):
+    """-> grids, grid_params (fluid rates NOT used by the benchmarks), coords.
+
+    Scoped to one sub-region when ``region_id`` is given.  Every downstream use
+    -- the seven benchmarks, the M1/M6 MIPs, the coupled DES -- reads this same
+    ``gp``/``coords`` pair, so the whole comparison moves to the sub-region
+    together rather than in pieces.
+    """
+    grids, gp, snap = PP.prepare_optimize_inputs(
+        PRED_FILE, target_datetime=ts,
+        region_k=region_k, region_id=region_id,
+    )
     coords = PP.extract_grid_coordinates(snap)
     return grids, gp, coords
+
+
+def _net_flow(gp, grids):
+    """sum_j(lam_j - rho_j) / sum_j(lam_j + rho_j) -- the instance-selection metric.
+
+    The share of the grid set's bike flow that is net outflow; 1 = pure demand,
+    negative = the set gains stock.  Same formula as select_snapshots.py and
+    pick_instance.py, evaluated on whatever grid set it is handed, so a snapshot
+    that is a global control can still be a live instance inside one sub-region.
+    """
+    drain = sum(gp[g]["lam"] - gp[g]["rho"] for g in grids)
+    flow = sum(gp[g]["lam"] + gp[g]["rho"] for g in grids)
+    return drain / flow if flow > 0 else float("nan")
 
 
 def _seed_for(args, index):
@@ -181,7 +205,7 @@ def _baseline_route(res):
             if r.get("grid") not in (None, "DEPOT") and r.get("y_swapped", 0) > 0]
 
 
-def run_m1(ts, out_dir):
+def run_m1(ts, out_dir, region_k=None, region_id=None):
     """Full pipeline.  Imported lazily so --no-mip never touches gurobipy."""
     from main_STGraph import run_optimization_pipeline
     os.makedirs(out_dir, exist_ok=True)
@@ -191,12 +215,13 @@ def run_m1(ts, out_dir):
         y_levels=Y_LEVELS, swap_time_c=SWAP_C, max_travel_time=MAX_TRAVEL,
         K_neighbors=K_NB, output_dir=out_dir, verbose=False,
         experiment_id="M1", instance_name="policy_cmp",
-        geo_fencing=True, knn_enabled=True, time_limit_s=TIME_LIMIT)
+        geo_fencing=True, knn_enabled=True, time_limit_s=TIME_LIMIT,
+        region_k=region_k, region_id=region_id)
     col = res.get("collector")
     return _baseline_route(res), res.get("objective"), getattr(col, "mip_gap_pct", None)
 
 
-def run_m6(ts, out_dir):
+def run_m6(ts, out_dir, region_k=None, region_id=None):
     """Greedy nearest-neighbour + 2-opt on the PSIV score."""
     from main_heuristic import run_heuristic_pipeline
     os.makedirs(out_dir, exist_ok=True)
@@ -205,7 +230,8 @@ def run_m6(ts, out_dir):
         vehicle_speed_kmh=SPEED, C_max=C_MAX, T_total=T_TOTAL, P_intervals=P_INT,
         y_levels=Y_LEVELS, swap_time_c=SWAP_C, max_travel_time=MAX_TRAVEL,
         K_neighbors=K_NB, output_dir=out_dir, verbose=False,
-        experiment_id="M6", instance_name="policy_cmp")
+        experiment_id="M6", instance_name="policy_cmp",
+        region_k=region_k, region_id=region_id)
     return _baseline_route(res), res.get("objective"), None
 
 
@@ -234,7 +260,19 @@ def main():
                     help="skip M1/M6 -- policies only, finishes in seconds")
     ap.add_argument("--out", default=None, help="output directory (default: timestamped)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and exit")
+    ap.add_argument("--k", type=int, default=None,
+                    help="partition granularity (10 or 20).  Setting --region "
+                         "without --k is an error rather than a silent fallback to "
+                         "the whole area")
+    ap.add_argument("--region", default=None,
+                    help="sub-region id, e.g. R01.  Every method -- the seven "
+                         "benchmarks, M1/M6 and the DES -- is then evaluated on "
+                         "that sub-region only")
     args = ap.parse_args()
+
+    if (args.k is None) != (args.region is None):
+        ap.error("--k and --region must be given together (or neither, for the "
+                 "region-wide comparison)")
 
     policy_fns = BP.all_policies(max_y=args.y_max)
     methods = [("NONE", "benchmark")] + [(p, "benchmark")
@@ -243,13 +281,16 @@ def main():
     if not args.no_mip:
         methods += [("M1", "ours"), ("M6", "ours")]
 
+    scope_tag = "k%d_%s" % (args.k, args.region) if args.region else "full"
     batch = args.out or os.path.join(
-        HERE, "Results", "policy_comparison_" + time.strftime("%Y%m%d_%H%M%S"))
+        HERE, "Results",
+        "policy_comparison_%s_%s" % (scope_tag, time.strftime("%Y%m%d_%H%M%S")))
     batch = os.path.abspath(batch)
 
     print(__doc__.split("USAGE")[0].strip()[:400])
     print("\n" + "=" * 72)
     print("  output   : %s" % batch)
+    print("  instance : %s" % (scope_tag if args.region else "full region (all grids)"))
     print("  snapshots: %s" % ", ".join(args.snapshots))
     print("  methods  : %s" % ", ".join(m for m, _ in methods))
     print("  DES reps : %d  (common random numbers)" % args.n_rep)
@@ -264,6 +305,7 @@ def main():
     routes_dir = os.path.join(batch, "routes")
     manifest = dict(created=time.strftime("%Y-%m-%d %H:%M:%S"),
                     prediction_file=PRED_FILE, snapshots=args.snapshots,
+                    region_k=args.k, region_id=args.region, instance=scope_tag,
                     n_rep=args.n_rep, seed=args.seed, no_mip=args.no_mip,
                     y_max=args.y_max,
                     variance_reduction="DES.evaluate_paired (common random numbers)",
@@ -284,12 +326,31 @@ def main():
         print("#" * 72, flush=True)
         t_snap = time.perf_counter()
 
-        grids, gp, coords = _load_snapshot(ts)
+        # Routes are built on the sub-region; the simulation runs the GLOBAL
+        # process and the verdict is read off the sub-region (score_cells).
+        grids, gp, coords = _load_snapshot(ts, args.k, args.region)
         th_s = gp[grids[0]]["theta_soon"]
         th_n = gp[grids[0]]["theta_normal"]
         run_seed = _seed_for(args, index)
-        print("  grids=%d  theta_soon=%.4f theta_normal=%.4f  seed=%d"
+        print("  route scope: grids=%d  theta_soon=%.4f theta_normal=%.4f  seed=%d"
               % (len(grids), th_s, th_n, run_seed), flush=True)
+
+        if args.region:
+            full_grids, full_gp, _ = _load_snapshot(ts)
+            sim_gp, th_s_sim, th_n_sim = full_gp, \
+                full_gp[full_grids[0]]["theta_soon"], full_gp[full_grids[0]]["theta_normal"]
+            score_cells = set(grids)
+            # Re-classify this snapshot inside the sub-region: the ladder was
+            # ranked region-wide, so which of its snapshots are live instances
+            # *here* has to be reported rather than assumed.
+            print("  sim scope  : grids=%d (global process)  theta_soon=%.4f"
+                  "  -> scored on %d sub-region grids"
+                  % (len(full_grids), th_s_sim, len(score_cells)), flush=True)
+            print("  net_flow region(%s)=%+.4f   full=%+.4f"
+                  % (args.region, _net_flow(gp, grids), _net_flow(full_gp, full_grids)),
+                  flush=True)
+        else:
+            sim_gp, th_s_sim, th_n_sim, score_cells = gp, th_s, th_n, None
 
         # ---- phase 1: build every route (the MIP runs here) ------------------
         routes, status, scalars = {}, {}, {}
@@ -301,9 +362,11 @@ def main():
                 if name in policy_fns:
                     route = policy_fns[name](gp, coords, T_TOTAL, C_MAX)
                 elif name == "M1":
-                    route, obj, gap = run_m1(ts, os.path.join(batch, "m1_raw", tag))
+                    route, obj, gap = run_m1(ts, os.path.join(batch, "m1_raw", tag),
+                                             args.k, args.region)
                 elif name == "M6":
-                    route, obj, _ = run_m6(ts, os.path.join(batch, "m6_raw", tag))
+                    route, obj, _ = run_m6(ts, os.path.join(batch, "m6_raw", tag),
+                                           args.k, args.region)
                 status[name] = "OK"
             except Exception as exc:                       # never kill the batch
                 status[name] = "ERROR: %s" % str(exc)[:110]
@@ -328,15 +391,18 @@ def main():
         print("\n  [DES] %d routes x %d replications, common random numbers"
               % (len(evalable), args.n_rep), flush=True)
         t_des = time.perf_counter()
-        ev = DES.evaluate_paired(gp, evalable, T_TOTAL, th_s, th_n,
-                                 n_rep=args.n_rep, seed=run_seed, dt=args.dt)
+        ev = DES.evaluate_paired(sim_gp, evalable, T_TOTAL, th_s_sim, th_n_sim,
+                                 n_rep=args.n_rep, seed=run_seed, dt=args.dt,
+                                 score_cells=score_cells)
         print("  [DES] done in %.1fs" % (time.perf_counter() - t_des), flush=True)
 
         # ---- phase 3: assemble rows -----------------------------------------
         seen_routes = {}
         for name, kind in methods:
             rec = {k: None for k in FIELDS}
-            rec.update(snapshot=ts, method=name, kind=kind, status=status[name])
+            rec.update(snapshot=ts, region_k=args.k, region_id=args.region,
+                       instance=scope_tag, method=name, kind=kind,
+                       status=status[name])
             route = routes[name]
             rec["n_stops"] = len(route)
             rec["total_swaps"] = int(sum(y for _, _, y in route))
@@ -364,6 +430,20 @@ def main():
             rec["DES_stockout_events"] = _r3(_v("stockout_events"))
             rec["DES_end_serviceable"] = _r3(_v("end_serviceable"))
             rec["DES_end_low"] = _r3(_v("end_low"))
+
+            rec["R_n_cells"] = _r3(_v("r_n_cells"))
+            rec["R_served_quality"] = _r3(_v("r_served_quality"))
+            rec["R_served_quality_ci"] = _r3(_v("r_served_quality", "ci95"))
+            rec["R_lost"] = _r3(_v("r_lost"))
+            rec["R_lost_ci"] = _r3(_v("r_lost", "ci95"))
+            rec["R_stockout_events"] = _r3(_v("r_stockout_events"))
+            rec["R_end_serviceable"] = _r3(_v("r_end_serviceable"))
+            rec["R_quality_per_cell"] = _r3(_v("r_quality_per_cell"))
+            rec["R_lost_per_cell"] = _r3(_v("r_lost_per_cell"))
+            rec["d_Rquality"] = _r3(_v("r_served_quality", "paired_delta"))
+            rec["d_Rquality_ci"] = _r3(_v("r_served_quality", "paired_ci95"))
+            rec["d_Rlost"] = _r3(_v("r_lost", "paired_delta"))
+            rec["d_Rlost_ci"] = _r3(_v("r_lost", "paired_ci95"))
 
             rec["V_served_quality"] = _r3(_v("v_served_quality"))
             rec["V_served_quality_ci"] = _r3(_v("v_served_quality", "ci95"))
@@ -396,13 +476,28 @@ def main():
             rec["d_Vq_per_stop"] = _r3(_v("v_quality_per_stop", "paired_delta"))
             rec["d_Vq_per_stop_ci"] = _r3(_v("v_quality_per_stop", "paired_ci95"))
 
-            print("  %-5s G:q=%8.2f d=%+7.2f+-%-6.2f lost=%7.2f d=%+6.2f | "
-                  "V:q/st=%7.3f d=%+7.3f | late=%.2f"
-                  % (name, rec["DES_served_quality"], rec["d_quality"] or 0.0,
-                     rec["d_quality_ci"] or 0.0, rec["DES_lost"],
-                     rec["d_lost"] or 0.0, rec["Vq_per_stop"] or 0.0,
-                     rec["d_Vq_per_stop"] or 0.0, rec["late_visits"] or 0.0),
-                  flush=True)
+            if score_cells is not None:
+                # When a sub-region is given, its numbers are the verdict, so
+                # they lead; the global figure is kept only as context.  Every
+                # number on the first line is a region TOTAL (the paired delta
+                # is a delta of that same total); the per-cell normalisation
+                # lives in the CSV as R_*_per_cell.
+                print("  %-5s R:q=%8.3f d=%+7.3f+-%-6.3f lost=%7.3f d=%+6.3f "
+                      "| (G:q=%8.2f) | V:q/st=%7.3f | late=%.2f"
+                      % (name, rec["R_served_quality"] or 0.0,
+                         rec["d_Rquality"] or 0.0, rec["d_Rquality_ci"] or 0.0,
+                         rec["R_lost"] or 0.0, rec["d_Rlost"] or 0.0,
+                         rec["DES_served_quality"] or 0.0,
+                         rec["Vq_per_stop"] or 0.0, rec["late_visits"] or 0.0),
+                      flush=True)
+            else:
+                print("  %-5s G:q=%8.2f d=%+7.2f+-%-6.2f lost=%7.2f d=%+6.2f | "
+                      "V:q/st=%7.3f d=%+7.3f | late=%.2f"
+                      % (name, rec["DES_served_quality"], rec["d_quality"] or 0.0,
+                         rec["d_quality_ci"] or 0.0, rec["DES_lost"],
+                         rec["d_lost"] or 0.0, rec["Vq_per_stop"] or 0.0,
+                         rec["d_Vq_per_stop"] or 0.0, rec["late_visits"] or 0.0),
+                      flush=True)
             rows.append(rec)
 
         manifest["runs"] += [{k: r[k] for k in
